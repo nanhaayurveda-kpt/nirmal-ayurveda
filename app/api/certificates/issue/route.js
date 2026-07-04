@@ -1,0 +1,116 @@
+// app/api/certificates/issue/route.js
+import { NextResponse } from "next/server";
+import { db } from "@/lib/db";
+import * as schema from "@/lib/schema";
+import { eq, and } from "drizzle-orm";
+import { cookies } from "next/headers";
+import { getSession } from "@/lib/session";
+import { setFlash } from "@/lib/flash";
+export async function POST(request) {
+  // ─── Auth ──────────────────────────────────────────────────────────────
+  const cookieStore = await cookies();
+  const token = cookieStore.get("session")?.value;
+  if (!token) {
+    return NextResponse.redirect(new URL("/login", request.url), { status: 303 });
+  }
+  const session = await getSession(token);
+  if (!session) {
+    return NextResponse.redirect(new URL("/login", request.url), { status: 303 });
+  }
+  const userResult = await db
+    .select()
+    .from(schema.users)
+    .where(eq(schema.users.email, session.email));
+  const user = userResult[0];
+  if (!user) {
+    return NextResponse.redirect(new URL("/login", request.url), { status: 303 });
+  }
+  // ─── Parse form ────────────────────────────────────────────────────────
+  const formData = await request.formData();
+  const studentIdRaw = formData.get("student_id");
+  const student_id = parseInt(studentIdRaw, 10);
+  const cert_type = formData.get("cert_type");
+  const issue_date = formData.get("issue_date");
+  const reason = formData.get("reason") || null;
+  const last_course = formData.get("last_course") || null;
+  const last_exam_passed = formData.get("last_exam_passed") || null;
+  const conduct = formData.get("conduct") || "Good";
+  const custom_content = formData.get("custom_content") || null;
+  if (isNaN(student_id)) {
+    await setFlash("error", "Invalid student");
+    return NextResponse.redirect(new URL("/certificates", request.url), { status: 303 });
+  }
+  if (!cert_type || !issue_date) {
+    await setFlash("error", "Certificate type and issue date are required");
+    return NextResponse.redirect(new URL("/certificates", request.url), { status: 303 });
+  }
+  // ─── Ownership check ───────────────────────────────────────────────────
+  const studentCheck = await db
+    .select()
+    .from(schema.students)
+    .where(
+      and(
+        eq(schema.students.id, student_id),
+      ),
+    );
+  if (!studentCheck.length) {
+    return NextResponse.redirect(new URL("/students", request.url), { status: 303 });
+  }
+  // ─── Duplicate check: same student + cert_type + issue_date ────────────
+  // Prevents accidental re-issue of the same certificate on the same day
+  const conditions = [
+    eq(schema.certificates.student_id, student_id),
+    eq(schema.certificates.cert_type, cert_type),
+    eq(schema.certificates.issue_date, issue_date),
+  ];
+  const existing = await db
+    .select()
+    .from(schema.certificates)
+    .where(and(...conditions));
+  if (existing.length > 0) {
+    await setFlash(
+      "error",
+      `A ${cert_type} certificate was already issued to ${studentCheck[0].name} on ${issue_date}.`,
+    );
+    return NextResponse.redirect(new URL("/certificates", request.url), { status: 303 });
+  }
+  // ─── Auto-generate unique serial no (TC/2026/001 pattern) ──────────────
+  const SERIAL_PREFIXES = {
+    tc: "TC",
+    character: "CC",
+    bonafide: "BC",
+    migration: "MC",
+  };
+  const prefix = SERIAL_PREFIXES[cert_type] || "CERT";
+  const serialYear = issue_date.slice(0, 4);
+  const sameTypeCerts = await db
+    .select({ serial_no: schema.certificates.serial_no })
+    .from(schema.certificates)
+    .where(
+      and(
+        eq(schema.certificates.cert_type, cert_type),
+      ),
+    );
+  let maxNum = 0;
+  sameTypeCerts.forEach((c) => {
+    if (c.serial_no && c.serial_no.startsWith(`${prefix}/${serialYear}/`)) {
+      const n = parseInt(c.serial_no.split("/")[2], 10);
+      if (!isNaN(n) && n > maxNum) maxNum = n;
+    }
+  });
+  const serial_no = `${prefix}/${serialYear}/${String(maxNum + 1).padStart(3, "0")}`;
+  // ─── Insert ────────────────────────────────────────────────────────────
+  await db.insert(schema.certificates).values({
+    student_id,
+    cert_type,
+    issue_date,
+    serial_no,
+    reason,
+    last_course,
+    last_exam_passed,
+    conduct,
+    custom_content,
+  });
+  await setFlash("success", "Certificate issued successfully!");
+  return NextResponse.redirect(new URL("/certificates", request.url), { status: 303 });
+}
